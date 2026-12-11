@@ -60,7 +60,7 @@ jobs:
           name: WalkieTalkie-Android-APKs
           path: dist-release
 
-      - name: Create or Update Release v1.1.0
+      - name: Create or Update Release v1.2.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -69,10 +69,10 @@ jobs:
             "dist-release/WalkieTalkie-debug.apk"
           )
           ls -lh "${ASSETS[@]}"
-          if gh release view v1.1.0 >/dev/null 2>&1; then
-            gh release upload v1.1.0 "${ASSETS[@]}" --clobber
+          if gh release view v1.2.0 >/dev/null 2>&1; then
+            gh release upload v1.2.0 "${ASSETS[@]}" --clobber
           else
-            gh release create v1.1.0 "${ASSETS[@]}" \
-              --title "Walkie Talkie v1.1.0" \
-              --notes "Walkie Talkie v1.1.0: Wi-Fi Direct P2P (no router/hotspot/SIM/internet), Screen-Off/Locked background listening Foreground Service, and glowing green incoming-voice ring light."
+            gh release create v1.2.0 "${ASSETS[@]}" \
+              --title "Walkie Talkie v1.2.0" \
+              --notes "Walkie Talkie v1.2.0: Crystal-clear jitter-buffered audio, zero self-echo half-duplex PTT, persistent UDP sockets, and new CODEXMASTER Walkie Talkie app icon."
           fi

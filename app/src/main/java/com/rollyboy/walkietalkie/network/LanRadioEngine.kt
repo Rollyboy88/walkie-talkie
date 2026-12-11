@@ -5,6 +5,8 @@ import android.net.wifi.WifiManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +43,7 @@ class LanRadioEngine(
 
     private val peerMap = ConcurrentHashMap<String, RadioPeer>()
     private val lastAudioSeqByPeer = ConcurrentHashMap<String, Int>()
+    private val addrCache = ConcurrentHashMap<String, InetAddress>()
     private val _peers = MutableStateFlow<List<RadioPeer>>(emptyList())
     val peers: StateFlow<List<RadioPeer>> = _peers.asStateFlow()
 
@@ -68,22 +71,36 @@ class LanRadioEngine(
     @Volatile
     private var p2pGroupOwnerIp: String = ""
 
+    @Volatile
+    private var cachedEndpoints: List<LanEndpoint> = emptyList()
+
+    @Volatile
+    private var selfIps: Set<String> = emptySet()
+
+    private val persistentTxSockets = ConcurrentHashMap<String, DatagramSocket>()
+    private val txAudioChannel = Channel<ByteArray>(
+        capacity = 24,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
     private var audioSeq: Int = 0
     private var presenceSocket: DatagramSocket? = null
     private var audioSocket: DatagramSocket? = null
     private var heartbeatJob: Job? = null
     private var presenceRxJob: Job? = null
     private var audioRxJob: Job? = null
+    private var audioTxJob: Job? = null
     private var activeSpeakerId: String? = null
     private var activeSpeakerLastPacketMs: Long = 0L
 
     private data class LanEndpoint(
         val localAddr: Inet4Address,
+        val ipString: String,
         val broadcastAddr: InetAddress?,
         val subnetPrefix: String
     )
 
-    private fun getLanEndpoints(): List<LanEndpoint> {
+    private fun refreshLanEndpoints(): List<LanEndpoint> {
         val list = mutableListOf<LanEndpoint>()
         val ifaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull()
             ?: return list
@@ -102,12 +119,34 @@ class LanRadioEngine(
             for (ia in iface.interfaceAddresses) {
                 val addr = ia.address as? Inet4Address ?: continue
                 if (ia.networkPrefixLength !in 8..30) continue
+                val ipStr = addr.hostAddress ?: continue
                 val b = addr.address
                 val prefix = "${b[0].toInt() and 0xFF}.${b[1].toInt() and 0xFF}.${b[2].toInt() and 0xFF}"
-                list.add(LanEndpoint(addr, ia.broadcast, prefix))
+                list.add(LanEndpoint(addr, ipStr, ia.broadcast, prefix))
             }
         }
+        cachedEndpoints = list
+        selfIps = list.map { it.ipString }.toSet()
+        _localIpSummary.value = list.joinToString(", ") { it.ipString }
         return list
+    }
+
+    private fun getTxSocket(ep: LanEndpoint): DatagramSocket? {
+        val existing = persistentTxSockets[ep.ipString]
+        if (existing != null && !existing.isClosed) return existing
+        return runCatching {
+            DatagramSocket(InetSocketAddress(ep.localAddr, 0)).apply {
+                broadcast = true
+            }.also { sock ->
+                persistentTxSockets[ep.ipString] = sock
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveAddr(ip: String): InetAddress? {
+        return addrCache[ip] ?: runCatching {
+            InetAddress.getByName(ip).also { addrCache[ip] = it }
+        }.getOrNull()
     }
 
     fun updateP2pGroup(connected: Boolean, isGroupOwner: Boolean, groupOwnerIp: String) {
@@ -115,6 +154,7 @@ class LanRadioEngine(
         p2pGroupOwner = isGroupOwner
         p2pGroupOwnerIp = groupOwnerIp
         scope.launch(Dispatchers.IO) {
+            refreshLanEndpoints()
             sendPresencePacket("HELLO")
         }
     }
@@ -131,6 +171,9 @@ class LanRadioEngine(
     fun setTalking(talking: Boolean) {
         val wasTalking = isTalkingFlag
         isTalkingFlag = talking
+        if (talking && !wasTalking) {
+            audioSeq = 0
+        }
         if (wasTalking != talking) {
             scope.launch(Dispatchers.IO) {
                 sendPresencePacket("HELLO")
@@ -140,6 +183,7 @@ class LanRadioEngine(
 
     fun start() {
         if (heartbeatJob?.isActive == true) return
+        refreshLanEndpoints()
 
         runCatching {
             multicastLock = wifiManager?.createMulticastLock("WalkieTalkieLock")?.apply {
@@ -170,6 +214,7 @@ class LanRadioEngine(
             runCatching {
                 val sock = DatagramSocket(null).apply {
                     reuseAddress = true
+                    receiveBufferSize = 65536
                     bind(InetSocketAddress(AUDIO_PORT))
                 }
                 audioSocket = sock
@@ -182,8 +227,15 @@ class LanRadioEngine(
             }
         }
 
+        audioTxJob = scope.launch(Dispatchers.IO) {
+            for (packetBytes in txAudioChannel) {
+                sendRawAudioPacket(packetBytes, currentChannel, excludeIp = null)
+            }
+        }
+
         heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
+                refreshLanEndpoints()
                 if (currentName.isNotBlank() && currentId.isNotBlank()) {
                     sendPresencePacket("HELLO")
                 }
@@ -200,8 +252,11 @@ class LanRadioEngine(
         heartbeatJob?.cancel()
         presenceRxJob?.cancel()
         audioRxJob?.cancel()
+        audioTxJob?.cancel()
         runCatching { presenceSocket?.close() }
         runCatching { audioSocket?.close() }
+        persistentTxSockets.values.forEach { runCatching { it.close() } }
+        persistentTxSockets.clear()
         presenceSocket = null
         audioSocket = null
         runCatching {
@@ -227,34 +282,35 @@ class LanRadioEngine(
         bb.putInt(audioSeq++)
         bb.put(pcm, 0, length)
 
-        sendRawAudioPacket(packetBytes, currentChannel, excludeIp = null)
+        txAudioChannel.trySend(packetBytes)
     }
 
     private fun sendRawAudioPacket(packetBytes: ByteArray, targetChannel: Int, excludeIp: String?) {
-        val endpoints = getLanEndpoints()
+        val endpoints = cachedEndpoints.ifEmpty { refreshLanEndpoints() }
         val targets = peerMap.values
-            .filter { it.channel == targetChannel && it.id != currentId && it.ip != excludeIp }
+            .filter { it.channel == targetChannel && it.id != currentId && it.ip != excludeIp && it.ip !in selfIps }
             .map { it.ip }
             .toMutableSet()
 
-        if (p2pConnected && !p2pGroupOwner && p2pGroupOwnerIp.isNotBlank() && p2pGroupOwnerIp != excludeIp) {
+        if (p2pConnected && !p2pGroupOwner && p2pGroupOwnerIp.isNotBlank() &&
+            p2pGroupOwnerIp != excludeIp && p2pGroupOwnerIp !in selfIps
+        ) {
             targets.add(p2pGroupOwnerIp)
         }
 
         for (ep in endpoints) {
-            runCatching {
-                DatagramSocket(InetSocketAddress(ep.localAddr, 0)).use { sock ->
-                    sock.broadcast = true
-                    for (ip in targets) {
-                        runCatching {
-                            val addr = InetAddress.getByName(ip)
-                            sock.send(DatagramPacket(packetBytes, packetBytes.size, addr, AUDIO_PORT))
-                        }
+            val sock = getTxSocket(ep) ?: continue
+            if (targets.isNotEmpty()) {
+                for (ip in targets) {
+                    val addr = resolveAddr(ip) ?: continue
+                    runCatching {
+                        sock.send(DatagramPacket(packetBytes, packetBytes.size, addr, AUDIO_PORT))
                     }
-                    ep.broadcastAddr?.let { bcast ->
-                        runCatching {
-                            sock.send(DatagramPacket(packetBytes, packetBytes.size, bcast, AUDIO_PORT))
-                        }
+                }
+            } else {
+                ep.broadcastAddr?.let { bcast ->
+                    runCatching {
+                        sock.send(DatagramPacket(packetBytes, packetBytes.size, bcast, AUDIO_PORT))
                     }
                 }
             }
@@ -272,36 +328,31 @@ class LanRadioEngine(
             put("ts", System.currentTimeMillis())
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val endpoints = getLanEndpoints()
-        _localIpSummary.value = endpoints.joinToString(", ") { it.localAddr.hostAddress ?: "" }
-
-        val knownIps = peerMap.values.map { it.ip }.toMutableSet()
-        if (p2pConnected && !p2pGroupOwner && p2pGroupOwnerIp.isNotBlank()) {
+        val endpoints = cachedEndpoints.ifEmpty { refreshLanEndpoints() }
+        val knownIps = peerMap.values.map { it.ip }.filter { it !in selfIps }.toMutableSet()
+        if (p2pConnected && !p2pGroupOwner && p2pGroupOwnerIp.isNotBlank() && p2pGroupOwnerIp !in selfIps) {
             knownIps.add(p2pGroupOwnerIp)
         }
 
         for (ep in endpoints) {
-            runCatching {
-                DatagramSocket(InetSocketAddress(ep.localAddr, 0)).use { sock ->
-                    sock.broadcast = true
-                    val targets = linkedSetOf<InetAddress>()
-                    ep.broadcastAddr?.let { targets.add(it) }
-                    runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-                    runCatching { targets.add(InetAddress.getByName("${ep.subnetPrefix}.1")) }
-                    for (ip in knownIps) {
-                        runCatching { targets.add(InetAddress.getByName(ip)) }
-                    }
-                    for (target in targets) {
-                        runCatching {
-                            sock.send(DatagramPacket(json, json.size, target, PRESENCE_PORT))
-                        }
-                    }
+            val sock = getTxSocket(ep) ?: continue
+            val targets = linkedSetOf<InetAddress>()
+            ep.broadcastAddr?.let { targets.add(it) }
+            resolveAddr("255.255.255.255")?.let { targets.add(it) }
+            resolveAddr("${ep.subnetPrefix}.1")?.let { if (it.hostAddress != ep.ipString) targets.add(it) }
+            for (ip in knownIps) {
+                resolveAddr(ip)?.let { targets.add(it) }
+            }
+            for (target in targets) {
+                runCatching {
+                    sock.send(DatagramPacket(json, json.size, target, PRESENCE_PORT))
                 }
             }
         }
     }
 
     private fun handlePresenceMessage(rawJson: String, remoteIp: String) {
+        if (remoteIp in selfIps) return
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
         val type = obj.optString("type", "")
         val id = obj.optString("id", "").trim()
@@ -337,7 +388,6 @@ class LanRadioEngine(
             }
             emitPeers()
 
-            // Relay peer table when acting as Wi-Fi Direct Group Owner so 3+ devices see each other
             if (p2pGroupOwner && prev == null) {
                 relayPeerAnnouncement(rawJson, excludeIp = remoteIp)
             }
@@ -346,22 +396,22 @@ class LanRadioEngine(
 
     private fun relayPeerAnnouncement(rawJson: String, excludeIp: String) {
         val bytes = rawJson.toByteArray(Charsets.UTF_8)
-        val targets = peerMap.values.map { it.ip }.filter { it != excludeIp }.distinct()
+        val targets = peerMap.values.map { it.ip }.filter { it != excludeIp && it !in selfIps }.distinct()
         if (targets.isEmpty()) return
-        for (ep in getLanEndpoints()) {
-            runCatching {
-                DatagramSocket(InetSocketAddress(ep.localAddr, 0)).use { sock ->
-                    for (ip in targets) {
-                        runCatching {
-                            sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), PRESENCE_PORT))
-                        }
-                    }
+        val endpoints = cachedEndpoints.ifEmpty { refreshLanEndpoints() }
+        for (ep in endpoints) {
+            val sock = getTxSocket(ep) ?: continue
+            for (ip in targets) {
+                val addr = resolveAddr(ip) ?: continue
+                runCatching {
+                    sock.send(DatagramPacket(bytes, bytes.size, addr, PRESENCE_PORT))
                 }
             }
         }
     }
 
     private fun handleAudioPacket(data: ByteArray, length: Int, remoteIp: String) {
+        if (remoteIp in selfIps) return
         val headerSize = 4 + 1 + 16 + 4
         if (length <= headerSize) return
         if (data[0] != MAGIC[0] || data[1] != MAGIC[1] || data[2] != MAGIC[2] || data[3] != MAGIC[3]) {
@@ -375,17 +425,17 @@ class LanRadioEngine(
 
         if (senderId.isBlank() || senderId == currentId) return
 
-        // Deduplicate if packet arrived via both unicast & broadcast/relay
+        // Drop duplicate/out-of-order packets while allowing fresh talk bursts (seq < 5)
         val prevSeq = lastAudioSeqByPeer[senderId]
-        if (prevSeq != null && seq == prevSeq) return
+        if (prevSeq != null && seq >= 5 && seq <= prevSeq && (prevSeq - seq) < 50) return
         lastAudioSeqByPeer[senderId] = seq
 
-        // Group Owner relays audio frames to other P2P clients on that channel
         if (p2pGroupOwner) {
             sendRawAudioPacket(data.copyOfRange(0, length), channel, excludeIp = remoteIp)
         }
 
-        if (channel != currentChannel) return
+        // Half-duplex: never play incoming audio while we are holding Talk
+        if (isTalkingFlag || channel != currentChannel) return
 
         val pcmLen = length - headerSize
         val pcm = data.copyOfRange(headerSize, length)
