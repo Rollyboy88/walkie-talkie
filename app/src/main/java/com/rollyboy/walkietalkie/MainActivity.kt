@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -17,6 +18,7 @@ import com.rollyboy.walkietalkie.ui.ProfileSettingsScreen
 import com.rollyboy.walkietalkie.ui.ProfileSetupScreen
 import com.rollyboy.walkietalkie.ui.WalkieTalkieScreen
 import com.rollyboy.walkietalkie.ui.WalkieViewModel
+import com.rollyboy.walkietalkie.ui.WifiDirectSheet
 import com.rollyboy.walkietalkie.ui.theme.WalkieTalkieTheme
 
 class MainActivity : ComponentActivity() {
@@ -30,9 +32,21 @@ class MainActivity : ComponentActivity() {
                 val vm: WalkieViewModel = viewModel()
                 val state by vm.uiState.collectAsState()
 
-                val micPermissionLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestPermission()
-                ) { _ -> }
+                val permissionsLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions()
+                ) { _ ->
+                    vm.ensureServiceRunning()
+                    vm.refreshDirectDiscovery()
+                }
+
+                LaunchedEffect(state.profile.isConfigured) {
+                    if (state.profile.isConfigured) {
+                        vm.ensureServiceRunning()
+                        if (!vm.hasMicPermission() || !vm.hasP2pPermission()) {
+                            permissionsLauncher.launch(vm.requiredRuntimePermissions())
+                        }
+                    }
+                }
 
                 when {
                     !state.profile.isConfigured -> {
@@ -41,9 +55,7 @@ class MainActivity : ComponentActivity() {
                             onGenerateId = { vm.generateUserId() },
                             onComplete = { name, id ->
                                 vm.saveProfile(name, id, state.profile.rogerBeep)
-                                if (!vm.hasMicPermission()) {
-                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
+                                permissionsLauncher.launch(vm.requiredRuntimePermissions())
                             }
                         )
                     }
@@ -63,9 +75,10 @@ class MainActivity : ComponentActivity() {
                             onSettingsClick = { vm.openSettings() },
                             onChannelCardClick = { vm.openChannelsSheet() },
                             onMembersClick = { vm.openMembersSheet() },
+                            onDirectClick = { vm.openDirectSheet() },
                             onTalkPressStart = {
                                 if (!vm.hasMicPermission()) {
-                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                                 } else {
                                     vm.startTalking()
                                 }
@@ -88,6 +101,20 @@ class MainActivity : ComponentActivity() {
                                 state = state,
                                 onSelectChannel = { ch -> vm.selectChannel(ch) },
                                 onDismiss = { vm.closeChannelsSheet() }
+                            )
+                        }
+
+                        if (state.showDirectSheet) {
+                            WifiDirectSheet(
+                                state = state,
+                                hasP2pPermission = vm.hasP2pPermission(),
+                                onRequestPermission = {
+                                    permissionsLauncher.launch(vm.requiredRuntimePermissions())
+                                },
+                                onScan = { vm.refreshDirectDiscovery() },
+                                onConnectPeer = { addr -> vm.connectDirectPeer(addr) },
+                                onDisconnect = { vm.disconnectDirectGroup() },
+                                onDismiss = { vm.closeDirectSheet() }
                             )
                         }
                     }

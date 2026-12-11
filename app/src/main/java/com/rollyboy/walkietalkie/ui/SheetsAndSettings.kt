@@ -27,6 +27,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -452,6 +453,156 @@ fun ProfileSettingsScreen(
                 )
             ) {
                 Text("Save Profile", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WifiDirectSheet(
+    state: WalkieUiState,
+    hasP2pPermission: Boolean,
+    onRequestPermission: () -> Unit,
+    onScan: () -> Unit,
+    onConnectPeer: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = WalkieColors.GraphiteCard,
+        contentColor = WalkieColors.TextPrimary,
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Wi-Fi Direct (No Internet/Hotspot)",
+                        color = WalkieColors.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = state.wifiDirect.statusText,
+                        color = if (state.wifiDirect.isConnected) WalkieColors.Connected else WalkieColors.CyanAccent,
+                        fontSize = 12.sp
+                    )
+                }
+                if (state.wifiDirect.isConnected) {
+                    TextButton(onClick = onDisconnect) {
+                        Text("Disconnect", color = WalkieColors.Highlight, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            if (!hasP2pPermission) {
+                Surface(
+                    color = WalkieColors.GraphiteChip,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, WalkieColors.Highlight)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Allow Nearby Wi-Fi Devices / Location permission so this phone can discover nearby Walkie Talkie phones.",
+                            color = WalkieColors.TextPrimary,
+                            fontSize = 13.sp
+                        )
+                        Button(
+                            onClick = onRequestPermission,
+                            colors = ButtonDefaults.buttonColors(containerColor = WalkieColors.Orange)
+                        ) {
+                            Text("Grant Permission")
+                        }
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onScan,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, WalkieColors.CyanAccent.copy(alpha = 0.7f))
+                ) {
+                    Text("Scan Nearby Phones", color = WalkieColors.CyanAccent, fontWeight = FontWeight.SemiBold)
+                }
+
+                if (state.wifiDirect.peers.isEmpty()) {
+                    Text(
+                        text = "No nearby devices found yet. Ensure Wi-Fi is ON on both phones and open Walkie Talkie on the other phone.",
+                        color = WalkieColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.height(260.dp)
+                    ) {
+                        items(state.wifiDirect.peers, key = { it.deviceAddress }) { peer ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onConnectPeer(peer.deviceAddress) },
+                                color = WalkieColors.GraphiteChip,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (peer.isWalkieApp) WalkieColors.Orange else WalkieColors.Divider
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (peer.isWalkieApp) "${peer.walkieName} (${peer.deviceName})" else peer.deviceName,
+                                            color = WalkieColors.TextPrimary,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = if (peer.isWalkieApp) "Walkie ID: ${peer.walkieId}" else peer.deviceAddress,
+                                            color = if (peer.isWalkieApp) WalkieColors.CyanAccent else WalkieColors.TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    Text(
+                                        text = when (peer.status) {
+                                            0 -> "Connected"
+                                            1 -> "Invited"
+                                            else -> "Tap to Connect"
+                                        },
+                                        color = if (peer.status == 0) WalkieColors.Connected else WalkieColors.Highlight,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

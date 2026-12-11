@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
@@ -59,6 +60,7 @@ fun WalkieTalkieScreen(
     onSettingsClick: () -> Unit,
     onChannelCardClick: () -> Unit,
     onMembersClick: () -> Unit,
+    onDirectClick: () -> Unit,
     onTalkPressStart: () -> Unit,
     onTalkPressRelease: () -> Unit,
     onChannelsClick: () -> Unit,
@@ -70,24 +72,36 @@ fun WalkieTalkieScreen(
         initialValue = 1.0f,
         targetValue = 1.06f,
         animationSpec = infiniteRepeatable(
-            animation = tween(550),
+            animation = tween(480),
             repeatMode = RepeatMode.Reverse
         ),
         label = "pulseScale"
     )
+    val greenGlowAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(420),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "greenGlowAlpha"
+    )
 
-    val hasLan = state.localIpSummary.isNotBlank()
+    val isReceiving = !state.isTalking && state.activeSpeakerName != null
+    val hasLan = state.localIpSummary.isNotBlank() || state.wifiDirect.isConnected
     val statusDotColor = when {
         state.isTalking -> WalkieColors.Orange
-        state.activeSpeakerName != null -> WalkieColors.Connected
+        isReceiving -> WalkieColors.Connected
         hasLan -> WalkieColors.Connected
+        state.wifiDirect.isEnabled -> WalkieColors.CyanAccent
         else -> WalkieColors.Highlight
     }
     val channelStatusText = when {
         state.isTalking -> "Transmitting..."
-        state.activeSpeakerName != null -> "Speaking: ${state.activeSpeakerName}"
+        isReceiving -> "Incoming: ${state.activeSpeakerName}"
+        state.wifiDirect.isConnected -> "Wi-Fi Direct Connected"
         hasLan -> "Connected"
-        else -> "Connect Wi-Fi / Hotspot"
+        else -> "Turn ON Wi-Fi for Direct"
     }
 
     Box(
@@ -112,7 +126,7 @@ fun WalkieTalkieScreen(
         ) {
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Top Header matching Walkie-Talkie-Fullscreen.png
+            // Top Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -139,20 +153,65 @@ fun WalkieTalkieScreen(
                     )
                 }
 
-                IconButton(
-                    onClick = onSettingsClick,
-                    modifier = Modifier.size(42.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_settings),
-                        contentDescription = "Profile & Settings",
-                        tint = Color.Unspecified,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    // Clickable Wi-Fi Direct pill
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onDirectClick),
+                        color = if (state.wifiDirect.isConnected) {
+                            WalkieColors.Connected.copy(alpha = 0.16f)
+                        } else {
+                            WalkieColors.GraphiteCard
+                        },
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.wifiDirect.isConnected) WalkieColors.Connected else WalkieColors.CyanAccent.copy(alpha = 0.6f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (state.wifiDirect.isConnected) WalkieColors.Connected
+                                        else if (state.wifiDirect.isEnabled) WalkieColors.CyanAccent
+                                        else WalkieColors.Highlight
+                                    )
+                            )
+                            Text(
+                                text = if (state.wifiDirect.isConnected) "Direct On" else "Wi-Fi Direct",
+                                color = WalkieColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onSettingsClick,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_settings),
+                            contentDescription = "Profile & Settings",
+                            tint = Color.Unspecified,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Channel Selector Card
             Surface(
@@ -161,14 +220,14 @@ fun WalkieTalkieScreen(
                     .shadow(
                         elevation = 14.dp,
                         shape = RoundedCornerShape(18.dp),
-                        ambientColor = WalkieColors.Orange.copy(alpha = 0.45f),
-                        spotColor = WalkieColors.Orange.copy(alpha = 0.45f)
+                        ambientColor = (if (isReceiving) WalkieColors.Connected else WalkieColors.Orange).copy(alpha = 0.45f),
+                        spotColor = (if (isReceiving) WalkieColors.Connected else WalkieColors.Orange).copy(alpha = 0.45f)
                     )
                     .clip(RoundedCornerShape(18.dp))
                     .clickable(onClick = onChannelCardClick),
                 color = WalkieColors.GraphiteCard.copy(alpha = 0.94f),
                 shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.5.dp, WalkieColors.Orange)
+                border = BorderStroke(1.5.dp, if (isReceiving) WalkieColors.Connected else WalkieColors.Orange)
             ) {
                 Row(
                     modifier = Modifier
@@ -211,7 +270,7 @@ fun WalkieTalkieScreen(
                             )
                             Text(
                                 text = channelStatusText,
-                                color = WalkieColors.TextPrimary.copy(alpha = 0.9f),
+                                color = if (isReceiving) WalkieColors.Connected else WalkieColors.TextPrimary.copy(alpha = 0.9f),
                                 fontSize = 14.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -228,9 +287,9 @@ fun WalkieTalkieScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Online Count & Live Member Chips (clickable to inspect full Names & IDs!)
+            // Online Count & Live Member Chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -267,7 +326,6 @@ fun WalkieTalkieScreen(
                         .background(WalkieColors.Divider)
                 )
 
-                // Your own chip
                 MemberChip(
                     label = "You (${state.profile.displayName})",
                     isSelf = true,
@@ -275,7 +333,6 @@ fun WalkieTalkieScreen(
                     onClick = onMembersClick
                 )
 
-                // Other peers on this channel
                 state.channelPeers.forEach { peer ->
                     MemberChip(
                         label = peer.name,
@@ -286,7 +343,6 @@ fun WalkieTalkieScreen(
                 }
             }
 
-            // Optional Warning / Permission Banner
             AnimatedVisibility(visible = state.statusMessage != null) {
                 state.statusMessage?.let { msg ->
                     Spacer(modifier = Modifier.height(10.dp))
@@ -317,37 +373,75 @@ fun WalkieTalkieScreen(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // Big Circular Orange Push-To-Talk Button
+            // Big Circular Orange Push-To-Talk Button + Glowing Green Ring Light when Receiving Voice!
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(276.dp)
-                    .scale(if (state.isTalking || state.activeSpeakerName != null) pulseScale else 1.0f)
+                    .size(292.dp)
+                    .scale(if (state.isTalking || isReceiving) pulseScale else 1.0f)
             ) {
-                // Soft outer aura ring
+                // Outer radial halo (Bright Green when receiving voice, Orange otherwise)
                 Box(
                     modifier = Modifier
-                        .size(274.dp)
+                        .size(290.dp)
+                        .alpha(if (isReceiving) greenGlowAlpha else 1f)
                         .clip(CircleShape)
                         .background(
                             Brush.radialGradient(
-                                colors = listOf(
-                                    WalkieColors.Orange.copy(alpha = if (state.isTalking) 0.55f else 0.25f),
-                                    Color.Transparent
-                                )
+                                colors = if (isReceiving) {
+                                    listOf(
+                                        WalkieColors.Connected.copy(alpha = 0.75f),
+                                        WalkieColors.Connected.copy(alpha = 0.28f),
+                                        Color.Transparent
+                                    )
+                                } else {
+                                    listOf(
+                                        WalkieColors.Orange.copy(alpha = if (state.isTalking) 0.58f else 0.25f),
+                                        Color.Transparent
+                                    )
+                                }
                             )
                         )
                 )
 
-                // Main PTT Sphere
+                // Dedicated Glowing Green Ring Light around the sphere when receiving audio
+                if (isReceiving) {
+                    Box(
+                        modifier = Modifier
+                            .size(262.dp)
+                            .alpha(greenGlowAlpha)
+                            .shadow(
+                                elevation = 28.dp,
+                                shape = CircleShape,
+                                ambientColor = WalkieColors.Connected,
+                                spotColor = WalkieColors.Connected
+                            )
+                            .clip(CircleShape)
+                            .border(
+                                width = 5.dp,
+                                brush = Brush.sweepGradient(
+                                    colors = listOf(
+                                        WalkieColors.Connected,
+                                        Color(0xFF8CFF9E),
+                                        WalkieColors.Connected,
+                                        Color(0xFF00E676),
+                                        WalkieColors.Connected
+                                    )
+                                ),
+                                shape = CircleShape
+                            )
+                    )
+                }
+
+                // Main Orange PTT Sphere
                 Box(
                     modifier = Modifier
-                        .size(246.dp)
+                        .size(244.dp)
                         .shadow(
-                            elevation = if (state.isTalking) 30.dp else 18.dp,
+                            elevation = if (state.isTalking) 30.dp else if (isReceiving) 24.dp else 18.dp,
                             shape = CircleShape,
-                            ambientColor = WalkieColors.Orange,
-                            spotColor = WalkieColors.Orange
+                            ambientColor = if (isReceiving) WalkieColors.Connected else WalkieColors.Orange,
+                            spotColor = if (isReceiving) WalkieColors.Connected else WalkieColors.Orange
                         )
                         .clip(CircleShape)
                         .background(
@@ -360,8 +454,12 @@ fun WalkieTalkieScreen(
                             )
                         )
                         .border(
-                            width = if (state.isTalking) 4.dp else 2.5.dp,
-                            color = if (state.isTalking) Color.White.copy(alpha = 0.85f) else WalkieColors.Highlight,
+                            width = if (isReceiving) 3.5.dp else if (state.isTalking) 4.dp else 2.5.dp,
+                            color = when {
+                                isReceiving -> Color(0xFF98FFAC)
+                                state.isTalking -> Color.White.copy(alpha = 0.85f)
+                                else -> WalkieColors.Highlight
+                            },
                             shape = CircleShape
                         )
                         .pointerInput(Unit) {
@@ -386,7 +484,7 @@ fun WalkieTalkieScreen(
                             painter = painterResource(id = R.drawable.ic_microphone),
                             contentDescription = "Hold to Talk",
                             tint = Color.White,
-                            modifier = Modifier.size(92.dp)
+                            modifier = Modifier.size(90.dp)
                         )
                         Text(
                             text = if (state.isTalking) "Talking..." else "Hold to Talk",
@@ -398,17 +496,21 @@ fun WalkieTalkieScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             Text(
                 text = when {
                     state.isTalking -> "Release to listen"
-                    state.activeSpeakerName != null -> "Receiving from ${state.activeSpeakerName}..."
+                    isReceiving -> "Speaking: ${state.activeSpeakerName}"
                     else -> "Release to listen"
                 },
-                color = if (state.isTalking) WalkieColors.Highlight else WalkieColors.TextSecondary,
+                color = when {
+                    isReceiving -> WalkieColors.Connected
+                    state.isTalking -> WalkieColors.Highlight
+                    else -> WalkieColors.TextSecondary
+                },
                 fontSize = 16.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.SemiBold
             )
 
             Spacer(modifier = Modifier.weight(1f))

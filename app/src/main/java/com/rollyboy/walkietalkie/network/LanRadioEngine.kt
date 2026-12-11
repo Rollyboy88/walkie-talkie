@@ -40,6 +40,7 @@ class LanRadioEngine(
     private var multicastLock: WifiManager.MulticastLock? = null
 
     private val peerMap = ConcurrentHashMap<String, RadioPeer>()
+    private val lastAudioSeqByPeer = ConcurrentHashMap<String, Int>()
     private val _peers = MutableStateFlow<List<RadioPeer>>(emptyList())
     val peers: StateFlow<List<RadioPeer>> = _peers.asStateFlow()
 
@@ -57,6 +58,15 @@ class LanRadioEngine(
 
     @Volatile
     private var isTalkingFlag: Boolean = false
+
+    @Volatile
+    private var p2pConnected: Boolean = false
+
+    @Volatile
+    private var p2pGroupOwner: Boolean = false
+
+    @Volatile
+    private var p2pGroupOwnerIp: String = ""
 
     private var audioSeq: Int = 0
     private var presenceSocket: DatagramSocket? = null
@@ -98,6 +108,15 @@ class LanRadioEngine(
             }
         }
         return list
+    }
+
+    fun updateP2pGroup(connected: Boolean, isGroupOwner: Boolean, groupOwnerIp: String) {
+        p2pConnected = connected
+        p2pGroupOwner = isGroupOwner
+        p2pGroupOwnerIp = groupOwnerIp
+        scope.launch(Dispatchers.IO) {
+            sendPresencePacket("HELLO")
+        }
     }
 
     fun updateIdentity(userId: String, name: String, channel: Int) {
@@ -208,24 +227,30 @@ class LanRadioEngine(
         bb.putInt(audioSeq++)
         bb.put(pcm, 0, length)
 
+        sendRawAudioPacket(packetBytes, currentChannel, excludeIp = null)
+    }
+
+    private fun sendRawAudioPacket(packetBytes: ByteArray, targetChannel: Int, excludeIp: String?) {
         val endpoints = getLanEndpoints()
-        val sameChannelIps = peerMap.values
-            .filter { it.channel == currentChannel && it.id != senderId }
+        val targets = peerMap.values
+            .filter { it.channel == targetChannel && it.id != currentId && it.ip != excludeIp }
             .map { it.ip }
-            .distinct()
+            .toMutableSet()
+
+        if (p2pConnected && !p2pGroupOwner && p2pGroupOwnerIp.isNotBlank() && p2pGroupOwnerIp != excludeIp) {
+            targets.add(p2pGroupOwnerIp)
+        }
 
         for (ep in endpoints) {
             runCatching {
                 DatagramSocket(InetSocketAddress(ep.localAddr, 0)).use { sock ->
                     sock.broadcast = true
-                    // Reliable unicast to peers on the same channel
-                    for (ip in sameChannelIps) {
+                    for (ip in targets) {
                         runCatching {
                             val addr = InetAddress.getByName(ip)
                             sock.send(DatagramPacket(packetBytes, packetBytes.size, addr, AUDIO_PORT))
                         }
                     }
-                    // Broadcast fallback across subnet
                     ep.broadcastAddr?.let { bcast ->
                         runCatching {
                             sock.send(DatagramPacket(packetBytes, packetBytes.size, bcast, AUDIO_PORT))
@@ -250,7 +275,10 @@ class LanRadioEngine(
         val endpoints = getLanEndpoints()
         _localIpSummary.value = endpoints.joinToString(", ") { it.localAddr.hostAddress ?: "" }
 
-        val knownIps = peerMap.values.map { it.ip }.distinct()
+        val knownIps = peerMap.values.map { it.ip }.toMutableSet()
+        if (p2pConnected && !p2pGroupOwner && p2pGroupOwnerIp.isNotBlank()) {
+            knownIps.add(p2pGroupOwnerIp)
+        }
 
         for (ep in endpoints) {
             runCatching {
@@ -259,7 +287,6 @@ class LanRadioEngine(
                     val targets = linkedSetOf<InetAddress>()
                     ep.broadcastAddr?.let { targets.add(it) }
                     runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-                    // Gateway .1 (helps Hotspot clients discover Hotspot host)
                     runCatching { targets.add(InetAddress.getByName("${ep.subnetPrefix}.1")) }
                     for (ip in knownIps) {
                         runCatching { targets.add(InetAddress.getByName(ip)) }
@@ -309,6 +336,28 @@ class LanRadioEngine(
                 onRemoteTalkEnded()
             }
             emitPeers()
+
+            // Relay peer table when acting as Wi-Fi Direct Group Owner so 3+ devices see each other
+            if (p2pGroupOwner && prev == null) {
+                relayPeerAnnouncement(rawJson, excludeIp = remoteIp)
+            }
+        }
+    }
+
+    private fun relayPeerAnnouncement(rawJson: String, excludeIp: String) {
+        val bytes = rawJson.toByteArray(Charsets.UTF_8)
+        val targets = peerMap.values.map { it.ip }.filter { it != excludeIp }.distinct()
+        if (targets.isEmpty()) return
+        for (ep in getLanEndpoints()) {
+            runCatching {
+                DatagramSocket(InetSocketAddress(ep.localAddr, 0)).use { sock ->
+                    for (ip in targets) {
+                        runCatching {
+                            sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), PRESENCE_PORT))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -322,8 +371,20 @@ class LanRadioEngine(
         val idBytes = data.copyOfRange(5, 21)
         val zeroIdx = idBytes.indexOf(0.toByte()).let { if (it < 0) 16 else it }
         val senderId = String(idBytes, 0, zeroIdx, Charsets.UTF_8).trim()
+        val seq = ByteBuffer.wrap(data, 21, 4).int
 
         if (senderId.isBlank() || senderId == currentId) return
+
+        // Deduplicate if packet arrived via both unicast & broadcast/relay
+        val prevSeq = lastAudioSeqByPeer[senderId]
+        if (prevSeq != null && seq == prevSeq) return
+        lastAudioSeqByPeer[senderId] = seq
+
+        // Group Owner relays audio frames to other P2P clients on that channel
+        if (p2pGroupOwner) {
+            sendRawAudioPacket(data.copyOfRange(0, length), channel, excludeIp = remoteIp)
+        }
+
         if (channel != currentChannel) return
 
         val pcmLen = length - headerSize
